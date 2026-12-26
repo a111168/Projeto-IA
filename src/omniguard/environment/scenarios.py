@@ -252,6 +252,40 @@ class Scenario:
             description=self.description,
         )
 
+    def freeze_dynamics(self, ticks: int) -> Scenario:
+        """Return a copy whose dynamics are a fixed schedule of `ticks` ticks.
+
+        The events are generated once, on a clone without agents. Every run of
+        the returned scenario therefore attempts the same events at the same
+        ticks, whatever the agents do. An event may still be rejected locally
+        (e.g. a door with an agent on it), but that no longer changes the
+        random draws of later ticks.
+        """
+        recorder = self.clone()
+        manager = recorder.create_dynamic_manager()
+        for tick in range(1, ticks + 1):
+            manager.step(tick)
+
+        frozen = self.clone()
+        frozen.scheduled_events = [
+            ScheduledEvent(ev.tick, ev.event_type, ev.target_id, dict(ev.details))
+            for ev in manager.event_log
+            if ev.applied
+        ]
+        frozen.dynamic_config = DynamicConfig.from_dict({
+            **self.dynamic_config.to_dict(),
+            "door_toggle_prob": 0.0,
+            "barrier_toggle_prob": 0.0,
+            "charging_outage_prob": 0.0,
+            "charging_recovery_prob": 0.0,
+            "edge_congestion_prob": 0.0,
+            "edge_clear_prob": 0.0,
+            "edge_block_prob": 0.0,
+            "edge_unblock_prob": 0.0,
+            "new_intruder_spawn_prob": 0.0,
+        })
+        return frozen
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "name": self.name,

@@ -337,6 +337,23 @@ class TestScenariosAndVisualization(unittest.TestCase):
             loaded = Scenario.load_json(json_path)
             self.assertEqual(loaded.to_dict(), sc1.to_dict())
 
+    def test_frozen_dynamics_do_not_depend_on_agents(self) -> None:
+        base = ScenarioGenerator.from_difficulty(Difficulty.HARD, seed=1)
+        frozen = base.freeze_dynamics(100)
+
+        def attempts(occupy_door: bool):
+            sc = frozen.clone()
+            manager = sc.create_dynamic_manager()
+            held = [sc.graph.doors()[0].id] if occupy_door else []
+            return [
+                [(e.event_type, e.target_id) for e in manager.step(t, held)]
+                for t in range(1, 101)
+            ]
+
+        self.assertEqual(attempts(False), attempts(True))
+        self.assertTrue(frozen.scheduled_events)
+        self.assertEqual(base.scheduled_events, [])
+
     def test_ascii_visualization_and_summary(self) -> None:
         sc = ScenarioGenerator.from_difficulty(Difficulty.EASY, seed=7)
         base_id = sc.graph.drone_bases()[0].id
