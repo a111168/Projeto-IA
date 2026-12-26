@@ -1,4 +1,10 @@
-"""Heuristic factories: factory(graph, goals) -> (node -> estimated cost)."""
+"""Heuristic factories: factory(graph, goals) -> (node -> estimated cost).
+
+Current edge costs are base_cost * multiplier; blocked edges and closed nodes
+are removed. A heuristic h is admissible if h(n) <= h*(n), and consistent if
+h(n) <= c(n, m) + h(m). Both claims below hold for the graph as it is when the
+search runs (every search replans from scratch).
+"""
 
 from __future__ import annotations
 
@@ -10,43 +16,42 @@ def zero(graph, goals):
     return lambda node: 0.0
 
 
-def _unit_costs(graph) -> list[float]:
-    """Current cost per unit of Manhattan distance, for every open edge."""
-    return [
-        e.effective_cost / d
-        for e in graph.all_edges()
-        if not e.is_blocked and (d := graph.manhattan_distance(e.source, e.target)) > 0
-    ]
+def manhattan(graph, goals):
+    """Reference heuristic: Manhattan distance times the cheapest unit cost.
 
-
-def _scaled_manhattan(graph, goals, scale: float):
+    Admissible and consistent.
+    """
+    scale = min(
+        (e.effective_cost / d for e in graph.all_edges()
+         if not e.is_blocked and (d := graph.manhattan_distance(e.source, e.target)) > 0),
+        default=0.0,
+    )
     return lambda node: scale * min(graph.manhattan_distance(node, g) for g in goals)
 
 
-def manhattan(graph, goals):
-    """Reference heuristic. Admissible: scaled by the cheapest unit cost."""
-    return _scaled_manhattan(graph, goals, min(_unit_costs(graph), default=0.0))
+class OneStepLookaheadHeuristic:
+    """Own heuristic 2: real cost of the next move plus Manhattan from there.
 
-
-class CongestionScaledHeuristic:
-    """Own heuristic 1: Manhattan scaled by the MEAN current unit cost.
-
-    Reacts to congestion. NOT admissible: it may return costlier paths in
-    exchange for fewer expansions.
+    h(n) = min over open neighbours m of c(n, m) + manhattan(m); 0 at a goal.
+    Admissible: every path from n starts with one of those moves. Consistent:
+    h(n) <= c(n, m) + manhattan(m) <= c(n, m) + h(m). Never below Manhattan,
+    and it sees congestion and blocks around n.
     """
 
     def __call__(self, graph, goals):
-        costs = _unit_costs(graph)
-        scale = sum(costs) / len(costs) if costs else 0.0
-        return _scaled_manhattan(graph, goals, scale)
+        base = manhattan(graph, goals)
+        return lambda node: 0.0 if node in goals else min(
+            (cost + base(nbr) for nbr, cost in graph.neighbors(node)), default=math.inf
+        )
 
 
 class StaticDistanceHeuristic:
-    """Own heuristic 2: exact distance on the building ignoring obstacles.
+    """Own heuristic 1: exact distance in the building without obstacles.
 
-    Uses base costs (walls respected; doors, barriers and blocks ignored),
-    scaled by the smallest current multiplier. Admissible and consistent.
-    Tables are cached per goal set, so use one instance per building.
+    Relaxed problem: walls are kept, but doors, barriers, blocks and congestion
+    are ignored. Dynamics can only remove edges or raise costs, so it stays
+    admissible and consistent (scaled down if a multiplier below 1 is set).
+    Tables are cached per goal set: use one instance per building.
     """
 
     def __init__(self) -> None:

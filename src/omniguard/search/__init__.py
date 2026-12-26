@@ -1,12 +1,12 @@
 """Search algorithms over the dynamic building graph."""
 
 from .astar import astar
-from .heuristics import CongestionScaledHeuristic, StaticDistanceHeuristic, manhattan, zero
+from .heuristics import OneStepLookaheadHeuristic, StaticDistanceHeuristic, manhattan, zero
 from .problem import SearchProblem, SearchResult
 from .uninformed import breadth_first, uniform_cost
 
 __all__ = [
-    "CongestionScaledHeuristic",
+    "OneStepLookaheadHeuristic",
     "SearchProblem",
     "SearchResult",
     "StaticDistanceHeuristic",

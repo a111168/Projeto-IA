@@ -119,7 +119,7 @@ class Simulation:
 
     # -- movement -------------------------------------------------------
 
-    def _route(self, start: str, goals):
+    def route(self, start: str, goals):
         result = astar(SearchProblem(self.graph, start, goals), self.heuristic)
         self.nodes_expanded += result.expanded
         return result
@@ -140,15 +140,15 @@ class Simulation:
         """Follow the goal only if a station stays reachable afterwards."""
         stations = [n.id for n in self.graph.charging_stations(only_available=True)]
         goal = self.goals.get(drone.id)
-        path = self._route(drone.node, [goal]).path if goal else None
+        path = self.route(drone.node, [goal]).path if goal else None
         if path and len(path) > 1:
             step = path[1]
-            back = self._route(step, stations)
+            back = self.route(step, stations)
             cost = self.graph.get_edge(drone.node, step).effective_cost
             needed = (cost + back.cost) * drone.kind.energy_per_unit * 1.3
             if not back.found or drone.battery > needed:
                 return step
-        to_station = self._route(drone.node, stations)
+        to_station = self.route(drone.node, stations)
         path = to_station.path
         return path[1] if path and len(path) > 1 else None
 

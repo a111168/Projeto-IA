@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from omniguard.environment import BuildingGraph, Difficulty, Node, NodeType, ScenarioGenerator
 from omniguard.search import (
-    CongestionScaledHeuristic, SearchProblem, StaticDistanceHeuristic,
+    OneStepLookaheadHeuristic, SearchProblem, StaticDistanceHeuristic,
     astar, breadth_first, manhattan, uniform_cost,
 )
 
@@ -23,25 +23,24 @@ class TestSearch(unittest.TestCase):
             rng = random.Random(seed)
             for tick in range(1, 41):
                 manager.step(tick)
-                start = rng.choice([n.id for n in g.all_nodes() if n.is_traversable])
-                reachable = {start}
-                frontier = [start]
-                while frontier:
-                    for neighbor, _ in g.neighbors(frontier.pop()):
-                        if neighbor not in reachable:
-                            reachable.add(neighbor)
-                            frontier.append(neighbor)
-                goals = sorted(reachable - {start})
-                if not goals:
-                    continue
-                goal = rng.choice(goals)
+                start, goal = rng.sample([n.id for n in g.all_nodes() if n.is_traversable], 2)
                 problem = SearchProblem(g, start, [goal])
                 best = uniform_cost(problem)
-                self.assertTrue(best.found)
-                for h in (manhattan, static):
+                if not best.found:
+                    for h in (manhattan, static):
+                        self.assertFalse(astar(problem, h).found)
+                    continue
+                for h in (manhattan, static, OneStepLookaheadHeuristic()):
                     self.assertAlmostEqual(astar(problem, h).cost, best.cost)
-                for other in (breadth_first(problem), astar(problem, CongestionScaledHeuristic())):
-                    self.assertGreaterEqual(other.cost, best.cost - 1e-9)
+                self.assertGreaterEqual(breadth_first(problem).cost, best.cost - 1e-9)
+                self._check_consistent(g, frozenset([goal]), static)
+
+    def _check_consistent(self, graph, goals, static) -> None:
+        for factory in (static, OneStepLookaheadHeuristic()):
+            h = factory(graph, goals)
+            for node in graph.all_nodes():
+                for nbr, cost in graph.neighbors(node.id):
+                    self.assertLessEqual(h(node.id), cost + h(nbr) + 1e-9)
 
     def test_no_goals(self) -> None:
         sc = ScenarioGenerator.from_difficulty(Difficulty.EASY, seed=1)
