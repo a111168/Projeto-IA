@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from omniguard.coordination import OPTIMIZERS, CooperativeInterception
 from omniguard.environment import Difficulty, ScenarioGenerator
 from omniguard.simulation import Simulation
+from omniguard.simulation.metrics import ENERGY_COST_PER_UNIT
 
 
 class TestCoordination(unittest.TestCase):
@@ -34,6 +35,28 @@ class TestCoordination(unittest.TestCase):
             strategy = CooperativeInterception(name)
             first = Simulation(scenario, strategy).run(100)
             self.assertEqual(first, Simulation(scenario, strategy).run(100))
+
+    def test_arrival_estimate_includes_operating_and_energy_cost(self) -> None:
+        scenario = ScenarioGenerator.from_difficulty(Difficulty.EASY, seed=1)
+        sim = Simulation(scenario, drone_types=("scout",), intruder_profiles=())
+        drone = sim.drones[0]
+        target, edge_cost = sim.graph.neighbors(drone.node)[0]
+
+        eta, projected_cost = CooperativeInterception()._arrival(sim, drone, target)
+        expected_cost = (
+            eta * drone.kind.cost_per_tick
+            + edge_cost * drone.kind.energy_per_unit * ENERGY_COST_PER_UNIT
+        )
+
+        self.assertAlmostEqual(projected_cost, expected_cost)
+
+    def test_operating_cost_breaks_equal_capture_score_ties(self) -> None:
+        strategy = CooperativeInterception(operational_cost_weight=0.01)
+
+        cheaper = strategy._assignment_score(0.8, 0.0, 10.0)
+        costlier = strategy._assignment_score(0.8, 0.0, 20.0)
+
+        self.assertGreater(cheaper, costlier)
 
 
 if __name__ == "__main__":

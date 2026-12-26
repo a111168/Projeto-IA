@@ -18,6 +18,7 @@ from dataclasses import dataclass
 import math
 import random
 
+from ..simulation.metrics import ENERGY_COST_PER_UNIT
 from .local_search import OPTIMIZERS
 
 
@@ -28,6 +29,7 @@ class CooperativeInterception:
     stay_bonus: float = 0.1  # avoids switching targets back and forth
     pursuit_weight: float = 2.0  # value of chasing the last known position
     discount: float = 40.0  # how much later interceptions are worth less
+    operational_cost_weight: float = 0.01
 
     def _predict(self, sim, start: str) -> dict[str, float]:
         """Return {node: expected tick offset at which the intruder is there}."""
@@ -54,16 +56,35 @@ class CooperativeInterception:
             node = route.path[-1]
         return times
 
-    def _arrival(self, sim, drone, target: str) -> float:
-        """Ticks until the drone can be at `target`; inf if out of reach."""
+    def _arrival(self, sim, drone, target: str) -> tuple[float, float]:
+        """Return (arrival ticks, projected operating cost); inf if out of reach."""
         start, pending = drone.node, 0.0
         if drone.next_node is not None:
             start, pending = drone.next_node, (1.0 - drone.progress) * drone.edge_cost
         route = sim.route(start, [target])
+        if not route.found:
+            return math.inf, math.inf
         cost = pending + route.cost
         if cost * drone.kind.energy_per_unit > 0.8 * drone.battery:
-            return math.inf
-        return cost / drone.kind.speed
+            return math.inf, math.inf
+        eta = cost / drone.kind.speed
+        operating_cost = (
+            eta * drone.kind.cost_per_tick
+            + cost * drone.kind.energy_per_unit * ENERGY_COST_PER_UNIT
+        )
+        return eta, operating_cost
+
+    def _assignment_score(
+        self,
+        interception_value: float,
+        stay_value: float,
+        operating_cost: float,
+    ) -> float:
+        return (
+            interception_value
+            + stay_value
+            - self.operational_cost_weight * operating_cost
+        )
 
     def _patrol(self, sim) -> dict[str, str]:
         """Visit assets to detect intruders, each drone a different one."""
@@ -94,7 +115,15 @@ class CooperativeInterception:
         if not drones:
             return {}
 
-        arrival = [[self._arrival(sim, d, o) for o in options] for d in drones]
+        estimates = [[self._arrival(sim, d, o) for o in options] for d in drones]
+        arrival = [[eta for eta, _ in row] for row in estimates]
+        costs = [[cost for _, cost in row] for row in estimates]
+        finite_costs = [cost for row in costs for cost in row if math.isfinite(cost)]
+        unreachable_cost = max(finite_costs, default=0.0) + 1.0
+        costs = [
+            [cost if math.isfinite(cost) else unreachable_cost for cost in row]
+            for row in costs
+        ]
         # threats: (weight, probability that drone d stops it from option o)
         threats = []
         for route in routes:
@@ -117,14 +146,21 @@ class CooperativeInterception:
 
         def score(solution: tuple[int, ...]) -> float:
             if solution not in cache:
-                value = sum(
+                interception_value = sum(
                     weight * (1.0 - math.prod(1.0 - table[i][j] for i, j in enumerate(solution)))
                     for weight, table in threats
                 )
-                value += sum(
+                stay_value = sum(
                     self.stay_bonus for i, j in enumerate(solution) if options[j] == previous[i]
                 )
-                cache[solution] = value
+                operating_cost = sum(
+                    costs[i][j] for i, j in enumerate(solution)
+                )
+                cache[solution] = self._assignment_score(
+                    interception_value,
+                    stay_value,
+                    operating_cost,
+                )
             return cache[solution]
 
         # Start: previous target if still an option, else the nearest option.

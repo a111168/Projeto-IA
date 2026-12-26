@@ -7,12 +7,13 @@ move in small sub-steps so that two agents cannot jump over each other.
 from __future__ import annotations
 
 import random
+from collections.abc import Callable
 
 from ..agents import DRONE_TYPES, PROFILES, Drone, Intruder
 from ..agents.base import gap
 from ..environment import EventType, Scenario
-from ..search import SearchProblem, astar, manhattan
-from .metrics import Metrics
+from ..search import SearchProblem, SearchResult, astar, manhattan
+from .metrics import ENERGY_COST_PER_UNIT, Metrics
 from .strategies import direct_pursuit
 
 SUBSTEPS = 10
@@ -27,11 +28,13 @@ class Simulation:
         heuristic=manhattan,
         drone_types: tuple[str, ...] = ("scout", "heavy"),
         intruder_profiles: tuple[str, ...] = ("opportunist", "evasive"),
+        search_algorithm: Callable[[SearchProblem], SearchResult] | None = None,
     ) -> None:
         self.scenario = scenario.clone()  # never mutate the caller's scenario
         self.graph = self.scenario.graph
         self.manager = self.scenario.create_dynamic_manager()
         self.strategy, self.heuristic = strategy, heuristic
+        self.search_algorithm = search_algorithm
         self.rng = random.Random(scenario.seed)
         bases = [n.id for n in self.graph.drone_bases()]
         self.drones = [
@@ -120,7 +123,12 @@ class Simulation:
     # -- movement -------------------------------------------------------
 
     def route(self, start: str, goals):
-        result = astar(SearchProblem(self.graph, start, goals), self.heuristic)
+        problem = SearchProblem(self.graph, start, goals)
+        result = (
+            self.search_algorithm(problem)
+            if self.search_algorithm is not None
+            else astar(problem, self.heuristic)
+        )
         self.nodes_expanded += result.expanded
         return result
 
@@ -146,7 +154,7 @@ class Simulation:
             back = self.route(step, stations)
             cost = self.graph.get_edge(drone.node, step).effective_cost
             needed = (cost + back.cost) * drone.kind.energy_per_unit * 1.3
-            if not back.found or drone.battery > needed:
+            if back.found and drone.battery > needed:
                 return step
         to_station = self.route(drone.node, stations)
         path = to_station.path
@@ -205,7 +213,7 @@ class Simulation:
             escaped=sum(i.status == "escaped" for i in self.intruders),
             mean_capture_time=sum(times) / len(times) if times else None,
             stolen_value=sum(i.loot_value for i in self.intruders if i.status == "escaped"),
-            operational_cost=self.operational_cost + 0.1 * energy,
+            operational_cost=self.operational_cost + ENERGY_COST_PER_UNIT * energy,
             energy_used=energy,
             stranded_drones=sum(d.stranded for d in self.drones),
             nodes_expanded=self.nodes_expanded,

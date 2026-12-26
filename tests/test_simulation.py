@@ -29,6 +29,16 @@ class TestSimulation(unittest.TestCase):
             self.assertLessEqual(first.captured + first.escaped, first.num_intruders)
             self.assertGreaterEqual(first.energy_used, 0.0)
 
+    def test_drone_does_not_leave_goal_without_reachable_charger(self) -> None:
+        scenario = ScenarioGenerator.from_difficulty(Difficulty.EASY, seed=1)
+        sim = Simulation(scenario, drone_types=("scout",), intruder_profiles=())
+        drone = sim.drones[0]
+        sim.goals[drone.id] = sim.graph.neighbors(drone.node)[0][0]
+        for station in sim.graph.charging_stations(only_available=True):
+            sim.graph.set_charging_available(station.id, False)
+
+        self.assertIsNone(sim._drone_next(drone))
+
 
 if __name__ == "__main__":
     unittest.main()

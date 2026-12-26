@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 
+ENERGY_COST_PER_UNIT = 0.1
+
 
 @dataclass
 class Metrics:
