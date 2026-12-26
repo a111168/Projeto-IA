@@ -7,7 +7,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from omniguard.environment import Difficulty, ScenarioGenerator
+from omniguard.environment import BuildingGraph, Difficulty, Node, NodeType, ScenarioGenerator
 from omniguard.search import (
     CongestionScaledHeuristic, SearchProblem, StaticDistanceHeuristic,
     astar, breadth_first, manhattan, uniform_cost,
@@ -23,7 +23,18 @@ class TestSearch(unittest.TestCase):
             rng = random.Random(seed)
             for tick in range(1, 41):
                 manager.step(tick)
-                start, goal = rng.sample([n.id for n in g.all_nodes() if n.is_traversable], 2)
+                start = rng.choice([n.id for n in g.all_nodes() if n.is_traversable])
+                reachable = {start}
+                frontier = [start]
+                while frontier:
+                    for neighbor, _ in g.neighbors(frontier.pop()):
+                        if neighbor not in reachable:
+                            reachable.add(neighbor)
+                            frontier.append(neighbor)
+                goals = sorted(reachable - {start})
+                if not goals:
+                    continue
+                goal = rng.choice(goals)
                 problem = SearchProblem(g, start, [goal])
                 best = uniform_cost(problem)
                 self.assertTrue(best.found)
@@ -36,6 +47,25 @@ class TestSearch(unittest.TestCase):
         sc = ScenarioGenerator.from_difficulty(Difficulty.EASY, seed=1)
         start = sc.graph.drone_bases()[0].id
         self.assertFalse(uniform_cost(SearchProblem(sc.graph, start, [])).found)
+
+    def test_unreachable_goal_and_replanning_after_door_opens(self) -> None:
+        graph = BuildingGraph()
+        graph.add_node(Node("start", NodeType.DRONE_BASE, (0.0, 0.0)))
+        graph.add_node(Node("door", NodeType.DOOR, (1.0, 0.0)))
+        graph.add_node(Node("goal", NodeType.ASSET, (2.0, 0.0)))
+        graph.add_edge("start", "door")
+        graph.add_edge("door", "goal")
+        problem = SearchProblem(graph, "start", ["goal"])
+
+        graph.set_node_blocked("door", True)
+        blocked_result = uniform_cost(problem)
+        self.assertFalse(blocked_result.found)
+        self.assertIsNone(blocked_result.path)
+
+        graph.set_node_blocked("door", False)
+        replanned = uniform_cost(problem)
+        self.assertTrue(replanned.found)
+        self.assertEqual(replanned.path, ["start", "door", "goal"])
 
 
 if __name__ == "__main__":
