@@ -40,6 +40,7 @@ def _summarize(results: list[Metrics], elapsed: float) -> dict[str, float | None
         raise ValueError("At least one run is required")
     intruders = sum(result.num_intruders for result in results)
     captured = sum(result.captured for result in results)
+    searches = sum(result.searches for result in results)
     return {
         "capture": captured / intruders if intruders else 0.0,
         "time": (
@@ -51,6 +52,9 @@ def _summarize(results: list[Metrics], elapsed: float) -> dict[str, float | None
         "stolen": sum(result.stolen_value for result in results) / len(results),
         "cost": sum(result.operational_cost for result in results) / len(results),
         "stranded": sum(result.stranded_drones for result in results) / len(results),
+        "expanded": (
+            sum(result.nodes_expanded for result in results) / searches if searches else 0.0
+        ),
         "seconds": elapsed / len(results),
     }
 
@@ -180,6 +184,7 @@ def main() -> None:
                     f"{name:20s} capture={results['capture']:.2f} "
                     f"time={capture_time:>5s} stolen={results['stolen']:6.0f} "
                     f"cost={results['cost']:6.1f} stranded/run={results['stranded']:4.2f} "
+                    f"expanded/search={results['expanded']:5.1f} "
                     f"s/run={results['seconds']:.2f}",
                     flush=True,
                 )

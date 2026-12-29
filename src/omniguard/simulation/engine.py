@@ -48,7 +48,7 @@ class Simulation:
         self.last_known: dict[str, str] = {}  # intruder id -> node
         self.patrol: dict[str, str] = {}
         self.goals: dict[str, str] = {}
-        self.tick = self.nodes_expanded = 0
+        self.tick = self.nodes_expanded = self.searches = 0
         self.operational_cost = 0.0
         exits = [n.id for n in self.graph.exits()]
         for name in intruder_profiles:
@@ -131,6 +131,7 @@ class Simulation:
             else astar(problem, self.heuristic)
         )
         self.nodes_expanded += result.expanded
+        self.searches += 1
         return result
 
     def _recharge(self, drone: Drone) -> None:
@@ -146,8 +147,15 @@ class Simulation:
             drone.battery = min(drone.kind.battery, drone.battery + node.charge_rate)
 
     def _can_recharge_from(self, drone: Drone, node: str, cost: float, stations) -> bool:
-        """Whether the battery covers `cost` plus the way from `node` to a station."""
+        """Whether the battery covers `cost` plus the way from `node` to a station.
+
+        Uses the second nearest station, if any: the nearest may be switched off.
+        """
         back = self.route(node, stations)
+        if back.found:
+            others = [s for s in stations if s != back.path[-1]]
+            second = self.route(node, others)
+            back = second if second.found else back
         needed = (cost + back.cost) * drone.kind.energy_per_unit * BATTERY_MARGIN
         return back.found and drone.battery > needed
 
@@ -182,8 +190,10 @@ class Simulation:
 
     def _move_intruder(self, intruder: Intruder, budget: float) -> None:
         if intruder.next_node is None:
-            step, expanded = intruder.next_step(self.graph, self.drones)
-            self.nodes_expanded += expanded
+            self._try_escape(intruder)
+            if intruder.status != "active":
+                return
+            step, _ = intruder.next_step(self.graph, self.drones)
             if step is None:
                 return
             intruder.depart(self.graph, step)
@@ -199,11 +209,15 @@ class Simulation:
             intruder.loot_value += asset.value
             intruder.loot_weight += asset.weight
             self.last_known[intruder.id] = node.id  # theft triggers an alarm
+        self._try_escape(intruder)
+
+    def _try_escape(self, intruder: Intruder) -> None:
+        """Leave through an exit once the quota is met or nothing is left to steal."""
         fleeing = (
             intruder.loot_count >= intruder.profile.quota
             or not self.graph.assets(only_uncollected=True)
         )
-        if fleeing and node.id in {n.id for n in self.graph.exits()}:
+        if fleeing and intruder.node in {n.id for n in self.graph.exits()}:
             intruder.status = "escaped"
             self.last_known.pop(intruder.id, None)
 
@@ -224,4 +238,5 @@ class Simulation:
             energy_used=energy,
             stranded_drones=sum(d.stranded for d in self.drones),
             nodes_expanded=self.nodes_expanded,
+            searches=self.searches,
         )

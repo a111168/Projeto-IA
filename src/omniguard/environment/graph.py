@@ -26,6 +26,8 @@ class BuildingGraph:
         self._adj: dict[str, dict[str, Edge]] = {}
         self._rev_adj: dict[str, set[str]] = {}
         self.topology_version: int = 0
+        self._scales: tuple[float, float] = (0.0, 1.0)
+        self._scales_version: int | None = None
 
     # ------------------------------------------------------------------
     # Basic structure & mutation
@@ -182,6 +184,23 @@ class BuildingGraph:
             if not e.is_blocked
         ]
         return min(costs) if costs else 1.0
+
+    def cost_scales(self) -> tuple[float, float]:
+        """Return (cheapest cost per Manhattan unit, lowest multiplier up to 1).
+
+        Used by the heuristics. Recomputed only when the building changes.
+        """
+        if self._scales_version != self.topology_version:
+            edges = self.all_edges()
+            per_unit = min(
+                (e.effective_cost / d for e in edges
+                 if not e.is_blocked and (d := self.manhattan_distance(e.source, e.target)) > 0),
+                default=0.0,
+            )
+            multiplier = min([1.0] + [e.cost_multiplier for e in edges])
+            self._scales = (per_unit, multiplier)
+            self._scales_version = self.topology_version
+        return self._scales
 
     # ------------------------------------------------------------------
     # Dynamic state mutations

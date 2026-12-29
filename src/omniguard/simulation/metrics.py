@@ -19,7 +19,8 @@ class Metrics:
     operational_cost: float
     energy_used: float
     stranded_drones: int
-    nodes_expanded: int
+    nodes_expanded: int  # by the drones only: intruders always use A*
+    searches: int  # route searches made by the drones
 
     @property
     def capture_rate(self) -> float:

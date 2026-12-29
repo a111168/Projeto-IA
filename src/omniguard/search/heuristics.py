@@ -21,11 +21,7 @@ def manhattan(graph, goals):
 
     Admissible and consistent.
     """
-    scale = min(
-        (e.effective_cost / d for e in graph.all_edges()
-         if not e.is_blocked and (d := graph.manhattan_distance(e.source, e.target)) > 0),
-        default=0.0,
-    )
+    scale, _ = graph.cost_scales()
     return lambda node: scale * min(graph.manhattan_distance(node, g) for g in goals)
 
 
@@ -61,7 +57,7 @@ class StaticDistanceHeuristic:
         table = self._cache.get(goals)
         if table is None:
             table = self._cache[goals] = self._distances(graph, goals)
-        scale = min([1.0] + [e.cost_multiplier for e in graph.all_edges()])
+        _, scale = graph.cost_scales()
         return lambda node: scale * table.get(node, math.inf)
 
     @staticmethod
