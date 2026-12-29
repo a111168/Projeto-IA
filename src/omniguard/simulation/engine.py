@@ -18,6 +18,7 @@ from .strategies import direct_pursuit
 
 SUBSTEPS = 10
 CAPTURE_GAP = 0.25
+BATTERY_MARGIN = 1.3
 
 
 class Simulation:
@@ -144,17 +145,23 @@ class Simulation:
         if drone.charging:
             drone.battery = min(drone.kind.battery, drone.battery + node.charge_rate)
 
+    def _can_recharge_from(self, drone: Drone, node: str, cost: float, stations) -> bool:
+        """Whether the battery covers `cost` plus the way from `node` to a station."""
+        back = self.route(node, stations)
+        needed = (cost + back.cost) * drone.kind.energy_per_unit * BATTERY_MARGIN
+        return back.found and drone.battery > needed
+
     def _drone_next(self, drone: Drone) -> str | None:
         """Follow the goal only if a station stays reachable afterwards."""
         stations = [n.id for n in self.graph.charging_stations(only_available=True)]
         goal = self.goals.get(drone.id)
+        if goal == drone.node and self._can_recharge_from(drone, drone.node, 0.0, stations):
+            return None  # already in position: hold it
         path = self.route(drone.node, [goal]).path if goal else None
         if path and len(path) > 1:
             step = path[1]
-            back = self.route(step, stations)
             cost = self.graph.get_edge(drone.node, step).effective_cost
-            needed = (cost + back.cost) * drone.kind.energy_per_unit * 1.3
-            if back.found and drone.battery > needed:
+            if self._can_recharge_from(drone, step, cost, stations):
                 return step
         to_station = self.route(drone.node, stations)
         path = to_station.path
