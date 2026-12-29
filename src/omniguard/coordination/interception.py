@@ -27,9 +27,13 @@ class CooperativeInterception:
     optimizer: str = "tabu"
     assumed_speed: float = 1.2  # guess of the intruder speed
     stay_bonus: float = 0.1  # avoids switching targets back and forth
-    pursuit_weight: float = 2.0  # value of chasing the last known position
+    pursuit_weight: float = 1.0  # value of chasing the last known position
     discount: float = 40.0  # how much later interceptions are worth less
     operational_cost_weight: float = 0.01
+
+    def __post_init__(self) -> None:
+        if not 0.0 <= self.pursuit_weight <= 1.0:
+            raise ValueError("pursuit_weight must be in [0, 1]")
 
     def _predict(self, sim, start: str) -> dict[str, float]:
         """Return {node: expected tick offset at which the intruder is there}."""
