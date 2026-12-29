@@ -66,6 +66,15 @@ class TestSearch(unittest.TestCase):
         self.assertTrue(replanned.found)
         self.assertEqual(replanned.path, ["start", "door", "goal"])
 
+    def test_cost_scales_follow_building_changes(self) -> None:
+        graph = BuildingGraph()
+        graph.add_node(Node("a", NodeType.CORRIDOR, (0.0, 0.0)))
+        graph.add_node(Node("b", NodeType.CORRIDOR, (1.0, 0.0)))
+        graph.add_edge("a", "b", base_cost=2.0)
+        self.assertEqual(graph.cost_scales(), (2.0, 1.0))
+        graph.set_edge_cost_multiplier("a", "b", 0.5)
+        self.assertEqual(graph.cost_scales(), (1.0, 0.5))
+
 
 if __name__ == "__main__":
     unittest.main()

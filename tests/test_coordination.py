@@ -58,6 +58,10 @@ class TestCoordination(unittest.TestCase):
 
         self.assertGreater(cheaper, costlier)
 
+    def test_pursuit_weight_must_be_a_probability(self) -> None:
+        with self.assertRaises(ValueError):
+            CooperativeInterception(pursuit_weight=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

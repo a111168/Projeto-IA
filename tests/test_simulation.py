@@ -9,6 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from omniguard.agents.base import Agent, gap
 from omniguard.environment import Difficulty, ScenarioGenerator
 from omniguard.simulation import Simulation
+from omniguard.simulation.engine import BATTERY_MARGIN
 
 
 class TestSimulation(unittest.TestCase):
@@ -38,6 +39,36 @@ class TestSimulation(unittest.TestCase):
             sim.graph.set_charging_available(station.id, False)
 
         self.assertIsNone(sim._drone_next(drone))
+
+    def test_drone_holds_position_at_goal(self) -> None:
+        scenario = ScenarioGenerator.from_difficulty(Difficulty.EASY, seed=1)
+        sim = Simulation(scenario, drone_types=("scout",), intruder_profiles=())
+        drone = sim.drones[0]
+        sim.goals[drone.id] = drone.node
+
+        self.assertIsNone(sim._drone_next(drone))
+        drone.battery = 1.0  # too low to wait: go and recharge
+        self.assertIsNotNone(sim._drone_next(drone))
+
+    def test_battery_check_uses_second_nearest_station(self) -> None:
+        scenario = ScenarioGenerator.from_difficulty(Difficulty.EASY, seed=1)
+        sim = Simulation(scenario, drone_types=("scout",), intruder_profiles=())
+        drone = sim.drones[0]
+        stations = [n.id for n in sim.graph.charging_stations()]
+        near, far = sorted(sim.route(drone.node, [s]).cost for s in stations)
+        self.assertLess(near, far)
+
+        drone.battery = (near + far) / 2 * drone.kind.energy_per_unit * BATTERY_MARGIN
+        self.assertFalse(sim._can_recharge_from(drone, drone.node, 0.0, stations))
+
+    def test_intruder_leaves_when_nothing_is_left_to_steal(self) -> None:
+        scenario = ScenarioGenerator.from_difficulty(Difficulty.EASY, seed=1)
+        for asset in scenario.graph.assets():
+            scenario.graph.collect_asset(asset.id, "someone")
+        sim = Simulation(scenario, lambda sim: {}, intruder_profiles=("evasive",))
+        result = sim.run(50)
+
+        self.assertEqual((result.ticks, result.escaped, result.stolen_value), (1, 1, 0))
 
 
 if __name__ == "__main__":

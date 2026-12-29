@@ -10,7 +10,8 @@ from omniguard.simulation import Metrics
 from experiments.compare import _summarize
 
 
-def _metrics(*, captured: int, capture_time: float | None, stranded: int) -> Metrics:
+def _metrics(*, captured: int, capture_time: float | None, stranded: int, expanded: int = 0, searches: int = 0
+) -> Metrics:
     return Metrics(
         ticks=10,
         num_drones=2,
@@ -22,7 +23,8 @@ def _metrics(*, captured: int, capture_time: float | None, stranded: int) -> Met
         operational_cost=1.0,
         energy_used=0.0,
         stranded_drones=stranded,
-        nodes_expanded=0,
+        nodes_expanded=expanded,
+        searches=searches,
     )
 
 
@@ -40,6 +42,16 @@ class TestExperimentSummary(unittest.TestCase):
             2.0,
         )
         self.assertEqual(result["stranded"], 1.0)
+
+    def test_expanded_nodes_are_averaged_per_search(self) -> None:
+        result = _summarize(
+            [
+                _metrics(captured=0, capture_time=None, stranded=0, expanded=30, searches=2),
+                _metrics(captured=0, capture_time=None, stranded=0, expanded=30, searches=4),
+            ],
+            2.0,
+        )
+        self.assertEqual(result["expanded"], 10.0)
 
 
 if __name__ == "__main__":
