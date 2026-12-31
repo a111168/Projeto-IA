@@ -1,16 +1,15 @@
 """Discrete-time simulation of one mission.
 
-Each tick: the building changes, strategy picks drone goals, then all agents
-move in small sub-steps so that two agents cannot jump over each other.
+Each tick: the building changes, the strategy picks the drone goals, then all
+agents move in small sub-steps so that two of them cannot jump over each other.
 """
 
 from __future__ import annotations
 
-import random
 from collections.abc import Callable
+import random
 
-from ..agents import DRONE_TYPES, PROFILES, Drone, Intruder
-from ..agents.base import gap
+from ..agents import DRONE_TYPES, PROFILES, Drone, Intruder, gap
 from ..environment import EventType, Scenario
 from ..search import SearchProblem, SearchResult, astar, manhattan
 from .metrics import ENERGY_COST_PER_UNIT, Metrics
@@ -21,45 +20,43 @@ CAPTURE_GAP = 0.25
 BATTERY_MARGIN = 1.3
 
 
+def default_search(problem: SearchProblem) -> SearchResult:
+    return astar(problem, manhattan)
+
+
 class Simulation:
     def __init__(
         self,
         scenario: Scenario,
         strategy=direct_pursuit,
-        heuristic=manhattan,
+        search: Callable[[SearchProblem], SearchResult] = default_search,
         drone_types: tuple[str, ...] = ("scout", "heavy"),
-        intruder_profiles: tuple[str, ...] = ("opportunist", "evasive"),
-        search_algorithm: Callable[[SearchProblem], SearchResult] | None = None,
     ) -> None:
-        self.scenario = scenario.clone()  # never mutate the caller's scenario
+        self.scenario = scenario.clone()  # never change the caller's scenario
         self.graph = self.scenario.graph
         self.manager = self.scenario.create_dynamic_manager()
-        self.strategy, self.heuristic = strategy, heuristic
-        self.search_algorithm = search_algorithm
+        self.strategy, self.search = strategy, search
         self.rng = random.Random(scenario.seed)
+        self.tick = self.nodes_expanded = self.searches = 0
+        self.operational_cost = 0.0
+        self.capture_times: list[int] = []
+        self.last_known: dict[str, str] = {}  # intruder id -> node
+        self.patrol: dict[str, str] = {}  # drone id -> asset it is visiting
+        self.goals: dict[str, str] = {}  # drone id -> node chosen by the strategy
+
         bases = [n.id for n in self.graph.drone_bases()]
         self.drones = [
             Drone(f"D{i + 1}", bases[i % len(bases)], kind=DRONE_TYPES[name])
             for i, name in enumerate(drone_types)
         ]
         self.intruders: list[Intruder] = []
-        self.entered: dict[str, int] = {}
-        self.capture_times: list[int] = []
-        self.last_known: dict[str, str] = {}  # intruder id -> node
-        self.patrol: dict[str, str] = {}
-        self.goals: dict[str, str] = {}
-        self.tick = self.nodes_expanded = self.searches = 0
-        self.operational_cost = 0.0
         exits = [n.id for n in self.graph.exits()]
-        for name in intruder_profiles:
-            self._add_intruder(self.rng.choice(exits), name)
-
-    # -- setup ----------------------------------------------------------
+        for profile in scenario.dynamics.intruder_profiles:
+            self._add_intruder(self.rng.choice(exits), profile)
 
     def _add_intruder(self, node: str, profile: str) -> None:
-        intruder = Intruder(f"I{len(self.intruders) + 1}", node, profile=PROFILES[profile])
-        self.intruders.append(intruder)
-        self.entered[intruder.id] = self.tick
+        name = f"I{len(self.intruders) + 1}"
+        self.intruders.append(Intruder(name, node, profile=PROFILES[profile], entered=self.tick))
 
     def active(self) -> list[Intruder]:
         return [i for i in self.intruders if i.status == "active"]
@@ -67,39 +64,38 @@ class Simulation:
     # -- main loop ------------------------------------------------------
 
     def run(self, max_ticks: int = 200) -> Metrics:
-        last_spawn = max(
-            (e.tick for e in self.scenario.scheduled_events
-             if e.event_type == EventType.NEW_INTRUDER_SPAWN),
-            default=0,
-        )
+        """Run until every intruder, present or still to come, is out of the building."""
+        spawns = [
+            event.tick for event in self.scenario.scheduled_events
+            if event.event_type == EventType.NEW_INTRUDER_SPAWN
+        ]
+        last_spawn = max(spawns, default=0)
         while self.tick < max_ticks and (self.active() or self.tick < last_spawn):
             self.step()
         return self.metrics()
 
     def step(self) -> None:
         self.tick += 1
-        agents = [*self.drones, *self.active()]
-        occupied = [n for a in agents for n in a.occupied()]
+        occupied = [node for agent in (*self.drones, *self.active()) for node in agent.occupied()]
         for event in self.manager.step(self.tick, occupied):
             if event.applied and event.event_type == EventType.NEW_INTRUDER_SPAWN:
-                self._add_intruder(event.target_id, event.details["profile"])
+                self._add_intruder(event.target_id, event.profile)
         self._detect()
         self.goals = self.strategy(self)
-        self.operational_cost += sum(d.kind.cost_per_tick for d in self.drones)
         for drone in self.drones:
+            self.operational_cost += drone.kind.cost_per_tick
             self._recharge(drone)
 
-        budget = {d.id: d.kind.speed / SUBSTEPS for d in self.drones}
-        budget.update({i.id: i.speed / SUBSTEPS for i in self.active()})
+        speeds = {intruder.id: intruder.speed for intruder in self.active()}
         for _ in range(SUBSTEPS):
             self._capture()
             for drone in self.drones:
-                self._move_drone(drone, budget[drone.id])
+                self._move_drone(drone, drone.kind.speed / SUBSTEPS)
             for intruder in self.active():
-                self._move_intruder(intruder, budget[intruder.id])
-            self._capture()
+                self._move_intruder(intruder, speeds[intruder.id] / SUBSTEPS)
+        self._capture()
 
-    # -- sensing and capture -------------------------------------------
+    # -- sensing and capture --------------------------------------------
 
     def _detect(self) -> None:
         for intruder in self.active():
@@ -108,41 +104,43 @@ class Simulation:
                 for d in self.drones if not d.stranded
             ):
                 self.last_known[intruder.id] = intruder.node
-        # Forget positions that a drone has reached without finding anyone.
-        visible = {i.node for i in self.active()}
+        # Forget the positions that a drone has reached without finding anyone.
+        intruder_nodes = {i.node for i in self.active()}
+        drone_nodes = {d.node for d in self.drones}
         for key, node in list(self.last_known.items()):
-            if node not in visible and any(d.node == node for d in self.drones):
+            if node in drone_nodes and node not in intruder_nodes:
                 del self.last_known[key]
 
     def _capture(self) -> None:
         for intruder in self.active():
             if any(not d.stranded and gap(d, intruder) <= CAPTURE_GAP for d in self.drones):
-                intruder.status = "captured"
-                self.capture_times.append(self.tick - self.entered[intruder.id])
-                self.last_known.pop(intruder.id, None)
+                self.capture_times.append(self.tick - intruder.entered)
+                self._remove(intruder, "captured")
 
-    # -- movement -------------------------------------------------------
+    def _remove(self, intruder: Intruder, status: str) -> None:
+        intruder.status = status
+        self.last_known.pop(intruder.id, None)
 
-    def route(self, start: str, goals):
-        problem = SearchProblem(self.graph, start, goals)
-        result = (
-            self.search_algorithm(problem)
-            if self.search_algorithm is not None
-            else astar(problem, self.heuristic)
-        )
+    # -- drones ---------------------------------------------------------
+
+    def route(self, start: str, goals) -> SearchResult:
+        """Search a route for a drone, counting the effort."""
+        result = self.search(SearchProblem(self.graph, start, goals))
         self.nodes_expanded += result.expanded
         self.searches += 1
         return result
 
     def _recharge(self, drone: Drone) -> None:
-        if drone.next_node is not None:
-            drone.charging = False
-            return
+        """Charge on a free station: starts below 90% of battery and goes on until full."""
         node = self.graph.get_node(drone.node)
-        full = drone.battery >= drone.kind.battery
-        busy = sum(d.charging and d.node == drone.node for d in self.drones if d is not drone)
-        low = drone.charging or drone.battery < 0.9 * drone.kind.battery
-        drone.charging = node.can_recharge and not full and low and busy < node.charge_capacity
+        others = sum(d.charging and d.node == drone.node for d in self.drones if d is not drone)
+        target = drone.kind.battery if drone.charging else 0.9 * drone.kind.battery
+        drone.charging = (
+            drone.next_node is None
+            and node.can_recharge
+            and others < node.charge_capacity
+            and drone.battery < target
+        )
         if drone.charging:
             drone.battery = min(drone.kind.battery, drone.battery + node.charge_rate)
 
@@ -152,30 +150,27 @@ class Simulation:
         Uses the second nearest station, if any: the nearest may be switched off.
         """
         back = self.route(node, stations)
-        if back.found:
-            others = [s for s in stations if s != back.path[-1]]
-            second = self.route(node, others)
-            back = second if second.found else back
-        needed = (cost + back.cost) * drone.kind.energy_per_unit * BATTERY_MARGIN
-        return back.found and drone.battery > needed
+        if not back.found:
+            return False
+        second = self.route(node, [s for s in stations if s != back.path[-1]])
+        distance = cost + (second if second.found else back).cost
+        return drone.battery > distance * drone.kind.energy_per_unit * BATTERY_MARGIN
 
     def _drone_next(self, drone: Drone) -> str | None:
-        """Follow the goal only if a station stays reachable afterwards."""
+        """Next node towards the goal, or to a station if the battery is too low for that."""
         stations = [n.id for n in self.graph.charging_stations(only_available=True)]
         goal = self.goals.get(drone.id)
         if goal == drone.node and self._can_recharge_from(drone, drone.node, 0.0, stations):
             return None  # already in position: hold it
-        path = self.route(drone.node, [goal]).path if goal else None
-        if path and len(path) > 1:
-            step = path[1]
+        step = self.route(drone.node, [goal]).next_node if goal else None
+        if step is not None:
             cost = self.graph.get_edge(drone.node, step).effective_cost
             if self._can_recharge_from(drone, step, cost, stations):
                 return step
-        to_station = self.route(drone.node, stations)
-        path = to_station.path
-        return path[1] if path and len(path) > 1 else None
+        return self.route(drone.node, stations).next_node
 
     def _move_drone(self, drone: Drone, budget: float) -> None:
+        budget, drone.leftover = budget + drone.leftover, 0.0
         if drone.charging or drone.stranded:
             return
         if drone.next_node is None:
@@ -188,52 +183,48 @@ class Simulation:
         drone.battery -= used * energy
         drone.energy_used += used * energy
 
+    # -- intruders ------------------------------------------------------
+
     def _move_intruder(self, intruder: Intruder, budget: float) -> None:
+        budget, intruder.leftover = budget + intruder.leftover, 0.0
         if intruder.next_node is None:
-            self._try_escape(intruder)
-            if intruder.status != "active":
+            if self._try_escape(intruder):
                 return
-            step, _ = intruder.next_step(self.graph, self.drones)
+            step = intruder.next_step(self.graph, self.drones)
             if step is None:
                 return
             intruder.depart(self.graph, step)
         intruder.advance(budget)
         if intruder.next_node is None:
-            self._arrive(intruder)
+            self._steal(intruder)
+            self._try_escape(intruder)
 
-    def _arrive(self, intruder: Intruder) -> None:
+    def _steal(self, intruder: Intruder) -> None:
         node = self.graph.get_node(intruder.node)
-        if node.has_uncollected_asset and intruder.loot_count < intruder.profile.quota:
-            asset = self.graph.collect_asset(node.id, intruder.id)
-            intruder.loot_count += 1
-            intruder.loot_value += asset.value
-            intruder.loot_weight += asset.weight
-            self.last_known[intruder.id] = node.id  # theft triggers an alarm
-        self._try_escape(intruder)
+        if node.has_uncollected_asset and not intruder.fleeing(self.graph):
+            node.asset.collected_by = intruder.id
+            intruder.loot.append(node.asset)
+            self.last_known[intruder.id] = node.id  # the theft triggers an alarm
 
-    def _try_escape(self, intruder: Intruder) -> None:
-        """Leave through an exit once the quota is met or nothing is left to steal."""
-        fleeing = (
-            intruder.loot_count >= intruder.profile.quota
-            or not self.graph.assets(only_uncollected=True)
-        )
-        if fleeing and intruder.node in {n.id for n in self.graph.exits()}:
-            intruder.status = "escaped"
-            self.last_known.pop(intruder.id, None)
+    def _try_escape(self, intruder: Intruder) -> bool:
+        at_exit = intruder.node in {n.id for n in self.graph.exits()}
+        if at_exit and intruder.fleeing(self.graph):
+            self._remove(intruder, "escaped")
+        return intruder.status == "escaped"
 
     # -- results --------------------------------------------------------
 
     def metrics(self) -> Metrics:
-        energy = sum(d.energy_used for d in self.drones)
         times = self.capture_times
+        energy = sum(d.energy_used for d in self.drones)
+        escaped = [i for i in self.intruders if i.status == "escaped"]
         return Metrics(
             ticks=self.tick,
-            num_drones=len(self.drones),
             num_intruders=len(self.intruders),
             captured=len(times),
-            escaped=sum(i.status == "escaped" for i in self.intruders),
+            escaped=len(escaped),
             mean_capture_time=sum(times) / len(times) if times else None,
-            stolen_value=sum(i.loot_value for i in self.intruders if i.status == "escaped"),
+            stolen_value=sum(asset.value for i in escaped for asset in i.loot),
             operational_cost=self.operational_cost + ENERGY_COST_PER_UNIT * energy,
             energy_used=energy,
             stranded_drones=sum(d.stranded for d in self.drones),

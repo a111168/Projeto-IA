@@ -15,6 +15,7 @@ Scout/heavy differences enter through arrival time (speed) and reachability
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cache
 import math
 import random
 
@@ -27,152 +28,112 @@ class CooperativeInterception:
     optimizer: str = "tabu"
     assumed_speed: float = 1.2  # guess of the intruder speed
     stay_bonus: float = 0.1  # avoids switching targets back and forth
-    pursuit_weight: float = 1.0  # value of chasing the last known position
     discount: float = 40.0  # how much later interceptions are worth less
-    operational_cost_weight: float = 0.01
+    cost_weight: float = 0.01  # importance of the operating cost
 
-    def __post_init__(self) -> None:
-        if not 0.0 <= self.pursuit_weight <= 1.0:
-            raise ValueError("pursuit_weight must be in [0, 1]")
+    def __call__(self, sim) -> dict[str, str]:
+        if not sim.last_known:  # nothing to intercept: keep sensing
+            return self._patrol(sim)
+        drones = [d for d in sim.drones if not d.stranded]
+        routes = [self._predict(sim, node) for node in sim.last_known.values()]
+        options = self._options(routes)
 
-    def _predict(self, sim, start: str) -> dict[str, float]:
-        """Return {node: expected tick offset at which the intruder is there}."""
-        times = {start: 0.0}
-        node, clock = start, 0.0
-        assets = sim.graph.assets(only_uncollected=True)
-        legs = [a.id for a in assets]
-        exits = [n.id for n in sim.graph.exits()]
-        for goals in (legs, exits):
-            if not goals:
-                continue
-            routes = [sim.route(node, [g]) for g in goals]
-            routes = [r for r in routes if r.found]
-            if not routes:
-                break
-            if goals is legs:
-                value = {a.id: a.asset.value for a in assets}
-                route = max(routes, key=lambda r: value[r.path[-1]] / (1.0 + r.cost))
-            else:
-                route = min(routes, key=lambda r: r.cost)
-            for a, b in zip(route.path, route.path[1:]):
-                clock += sim.graph.get_edge(a, b).effective_cost / self.assumed_speed
-                times.setdefault(b, clock)
-            node = route.path[-1]
-        return times
+        # Per drone and option; what is out of reach costs more than anything else.
+        estimates = [[self._arrival(sim, d, option) for option in options] for d in drones]
+        reachable = [cost for row in estimates for _, cost in row if cost < math.inf]
+        limit = max(reachable, default=0.0) + 1.0
+        costs = [[min(cost, limit) for _, cost in row] for row in estimates]
+        chances = [  # per route, drone and option
+            [
+                [self._chance(eta, route.get(option)) for option, (eta, _) in zip(options, row)]
+                for row in estimates
+            ]
+            for route in routes
+        ]
+        previous = [sim.goals.get(d.id) for d in drones]
 
-    def _arrival(self, sim, drone, target: str) -> tuple[float, float]:
-        """Return (arrival ticks, projected operating cost); inf if out of reach."""
-        start, pending = drone.node, 0.0
-        if drone.next_node is not None:
-            start, pending = drone.next_node, (1.0 - drone.progress) * drone.edge_cost
-        route = sim.route(start, [target])
-        if not route.found:
-            return math.inf, math.inf
-        cost = pending + route.cost
-        if cost * drone.kind.energy_per_unit > 0.8 * drone.battery:
-            return math.inf, math.inf
-        eta = cost / drone.kind.speed
-        operating_cost = (
-            eta * drone.kind.cost_per_tick
-            + cost * drone.kind.energy_per_unit * ENERGY_COST_PER_UNIT
+        @cache
+        def score(solution: tuple[int, ...]) -> float:
+            """Expected captures, plus a bonus for keeping targets, minus the operating cost."""
+            chosen = list(enumerate(solution))
+            captures = sum(
+                1.0 - math.prod(1.0 - chance[i][j] for i, j in chosen) for chance in chances
+            )
+            stay = sum(self.stay_bonus for i, j in chosen if options[j] == previous[i])
+            return captures + stay - self.cost_weight * sum(costs[i][j] for i, j in chosen)
+
+        # Start: previous target if still an option, else the nearest option.
+        start = tuple(
+            options.index(target) if target in options
+            else min(range(len(options)), key=lambda j: row[j][0])
+            for target, row in zip(previous, estimates)
         )
-        return eta, operating_cost
-
-    def _assignment_score(
-        self,
-        interception_value: float,
-        stay_value: float,
-        operating_cost: float,
-    ) -> float:
-        return (
-            interception_value
-            + stay_value
-            - self.operational_cost_weight * operating_cost
-        )
+        rng = random.Random(f"{sim.scenario.seed}:{sim.tick}")
+        best = OPTIMIZERS[self.optimizer](score, start, len(options), rng)
+        return {d.id: options[j] for d, j in zip(drones, best)}
 
     def _patrol(self, sim) -> dict[str, str]:
         """Visit assets to detect intruders, each drone a different one."""
         assets = [n.id for n in sim.graph.assets(only_uncollected=True)]
         goals: dict[str, str] = {}
+        if not assets:
+            return goals
         for drone in sim.drones:
             current = sim.patrol.get(drone.id)
-            taken = set(goals.values())
+            taken = goals.values()
             if current not in assets or current == drone.node or current in taken:
-                free = [a for a in assets if a not in taken and a != drone.node] or assets
-                if not free:
-                    break
-                current = sim.rng.choice(free)
+                free = [a for a in assets if a not in taken and a != drone.node]
+                current = sim.rng.choice(free or assets)
             goals[drone.id] = sim.patrol[drone.id] = current
         return goals
 
-    def __call__(self, sim) -> dict[str, str]:
-        if not sim.last_known:  # nothing to intercept: keep sensing
-            return self._patrol(sim)
-        routes = [self._predict(sim, node) for node in sim.last_known.values()]
-        options: list[str] = []
+    def _predict(self, sim, start: str) -> dict[str, float]:
+        """Expected route of an intruder: {node: ticks until it gets there}."""
+        value = {n.id: n.asset.value for n in sim.graph.assets(only_uncollected=True)}
+        exits = [n.id for n in sim.graph.exits()]
+        node, clock, times = start, 0.0, {start: 0.0}
+        for goals, merit in (
+            (value, lambda route: value[route.path[-1]] / (1.0 + route.cost)),
+            (exits, lambda route: -route.cost),
+        ):
+            if not goals:
+                continue
+            routes = [route for goal in goals if (route := sim.route(node, [goal])).found]
+            if not routes:
+                break
+            path = max(routes, key=merit).path
+            for a, b in zip(path, path[1:]):
+                clock += sim.graph.get_edge(a, b).effective_cost / self.assumed_speed
+                times.setdefault(b, clock)
+            node = path[-1]
+        return times
+
+    @staticmethod
+    def _options(routes: list[dict[str, float]]) -> list[str]:
+        """About eight points along each route, always with its start and its end."""
+        options = []
         for route in routes:
             points = list(route)
-            stride = max(1, len(points) // 8)
-            options += [points[0], *points[::stride], points[-1]]
-        options = list(dict.fromkeys(options))
-        drones = [d for d in sim.drones if not d.stranded]
-        if not drones:
-            return {}
+            options += [*points[:: max(1, len(points) // 8)], points[-1]]
+        return list(dict.fromkeys(options))  # without repetitions
 
-        estimates = [[self._arrival(sim, d, o) for o in options] for d in drones]
-        arrival = [[eta for eta, _ in row] for row in estimates]
-        costs = [[cost for _, cost in row] for row in estimates]
-        finite_costs = [cost for row in costs for cost in row if math.isfinite(cost)]
-        unreachable_cost = max(finite_costs, default=0.0) + 1.0
-        costs = [
-            [cost if math.isfinite(cost) else unreachable_cost for cost in row]
-            for row in costs
-        ]
-        # threats: (weight, probability that drone d stops it from option o)
-        threats = []
-        for route in routes:
-            table = []
-            for row in arrival:
-                probs = []
-                for option, eta in zip(options, row):
-                    p = 0.0
-                    if option in route and eta < math.inf:
-                        when = route[option]
-                        if when == 0.0:  # pursuit
-                            p = self.pursuit_weight / (1.0 + eta / 5.0)
-                        else:  # interception: useless if the drone is late
-                            p = math.exp(-max(0.0, eta - when) / 3.0) / (1.0 + when / self.discount)
-                    probs.append(p)
-                table.append(probs)
-            threats.append((1.0, table))
-        previous = [sim.goals.get(d.id) for d in drones]
-        cache: dict[tuple[int, ...], float] = {}
+    def _arrival(self, sim, drone, target: str) -> tuple[float, float]:
+        """Return (ticks to arrive, operating cost); inf if out of reach."""
+        start, pending = drone.node, 0.0
+        if drone.next_node is not None:  # it has to finish the current corridor first
+            start, pending = drone.next_node, (1.0 - drone.progress) * drone.edge_cost
+        distance = pending + sim.route(start, [target]).cost
+        energy = distance * drone.kind.energy_per_unit
+        if energy > 0.8 * drone.battery:
+            return math.inf, math.inf
+        eta = distance / drone.kind.speed
+        return eta, eta * drone.kind.cost_per_tick + energy * ENERGY_COST_PER_UNIT
 
-        def score(solution: tuple[int, ...]) -> float:
-            if solution not in cache:
-                interception_value = sum(
-                    weight * (1.0 - math.prod(1.0 - table[i][j] for i, j in enumerate(solution)))
-                    for weight, table in threats
-                )
-                stay_value = sum(
-                    self.stay_bonus for i, j in enumerate(solution) if options[j] == previous[i]
-                )
-                operating_cost = sum(
-                    costs[i][j] for i, j in enumerate(solution)
-                )
-                cache[solution] = self._assignment_score(
-                    interception_value,
-                    stay_value,
-                    operating_cost,
-                )
-            return cache[solution]
-
-        # Start: previous target if still an option, else the nearest option.
-        start = tuple(
-            options.index(prev) if prev in options
-            else min(range(len(options)), key=lambda j: arrival[i][j])
-            for i, prev in enumerate(previous)
-        )
-        rng = random.Random(f"{sim.scenario.seed}:{sim.tick}")
-        best = OPTIMIZERS[self.optimizer](score, start, len(options), rng)
-        return {d.id: options[j] for d, j in zip(drones, best)}
+    def _chance(self, eta: float, when: float | None) -> float:
+        """Chance of stopping an intruder expected `when`, for a drone that arrives in `eta`."""
+        if when is None:  # not on the route of this intruder
+            return 0.0
+        if when == 0.0:  # pursuit: go where it was last seen
+            return 1.0 / (1.0 + eta / 5.0)
+        late = max(0.0, eta - when)  # interception: useless if the drone is late
+        return math.exp(-late / 3.0) / (1.0 + when / self.discount)

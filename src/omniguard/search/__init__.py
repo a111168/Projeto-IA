@@ -1,18 +1,14 @@
-"""Search algorithms over the dynamic building graph."""
+"""Search algorithms over the building, one module each."""
 
 from .astar import astar
-from .heuristics import OneStepLookaheadHeuristic, StaticDistanceHeuristic, manhattan, zero
+from .bfs import bfs
+from .dfs import dfs
+from .greedy import greedy
+from .heuristics import StaticDistanceHeuristic, manhattan, one_step_lookahead
 from .problem import SearchProblem, SearchResult
-from .uninformed import breadth_first, uniform_cost
+from .ucs import ucs
 
 __all__ = [
-    "OneStepLookaheadHeuristic",
-    "SearchProblem",
-    "SearchResult",
-    "StaticDistanceHeuristic",
-    "astar",
-    "breadth_first",
-    "manhattan",
-    "uniform_cost",
-    "zero",
+    "SearchProblem", "SearchResult", "StaticDistanceHeuristic",
+    "astar", "bfs", "dfs", "greedy", "manhattan", "one_step_lookahead", "ucs",
 ]

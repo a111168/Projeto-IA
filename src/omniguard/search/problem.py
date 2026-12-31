@@ -10,17 +10,12 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+import math
 
 from ..environment import BuildingGraph
 
 
-@dataclass
 class SearchProblem:
-    graph: BuildingGraph
-    start: str
-    goals: frozenset[str]
-    penalty: Callable[[str], float] | None = None
-
     def __init__(
         self,
         graph: BuildingGraph,
@@ -35,21 +30,32 @@ class SearchProblem:
         moves = self.graph.neighbors(node)
         if self.penalty is None:
             return moves
-        return [(n, c + self.penalty(n)) for n, c in moves]
+        return [(nbr, cost + self.penalty(nbr)) for nbr, cost in moves]
+
+    def path_cost(self, path: list[str]) -> float:
+        return sum(dict(self.successors(a))[b] for a, b in zip(path, path[1:]))
 
 
 @dataclass
 class SearchResult:
-    path: list[str] | None
-    cost: float
-    expanded: int
+    """What every algorithm returns; without a path, the default values."""
+
+    path: list[str] | None = None
+    cost: float = math.inf
+    expanded: int = 0
 
     @property
     def found(self) -> bool:
         return self.path is not None
 
+    @property
+    def next_node(self) -> str | None:
+        """First move of the path; None without a path or already at the goal."""
+        return self.path[1] if self.path and len(self.path) > 1 else None
+
 
 def rebuild(parent: dict[str, str | None], node: str) -> list[str]:
+    """Follow the parents from the goal back to the start."""
     path = [node]
     while (prev := parent[path[-1]]) is not None:
         path.append(prev)

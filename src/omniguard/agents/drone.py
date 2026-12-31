@@ -9,7 +9,6 @@ from .base import Agent
 
 @dataclass(frozen=True)
 class DroneType:
-    name: str
     speed: float  # cost units per tick (keep <= 2)
     battery: float
     energy_per_unit: float  # battery spent per cost unit travelled
@@ -18,15 +17,19 @@ class DroneType:
 
 
 DRONE_TYPES = {
-    "scout": DroneType("scout", 1.6, 80.0, 2.0, 1.5, 4.0),
-    "heavy": DroneType("heavy", 1.2, 140.0, 1.5, 1.0, 3.0),
+    "scout": DroneType(
+        speed=1.6, battery=80.0, energy_per_unit=2.0, cost_per_tick=1.5, sensor_range=4.0
+    ),
+    "heavy": DroneType(
+        speed=1.2, battery=140.0, energy_per_unit=1.5, cost_per_tick=1.0, sensor_range=3.0
+    ),
 }
 
 
 @dataclass
 class Drone(Agent):
     kind: DroneType = DRONE_TYPES["scout"]
-    battery: float = 0.0
+    battery: float = 0.0  # starts full
     charging: bool = False
     energy_used: float = 0.0
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from functools import partial
 from pathlib import Path
 import random
 import sys
@@ -7,73 +8,95 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from omniguard.environment import BuildingGraph, Difficulty, Node, NodeType, ScenarioGenerator
+from omniguard.environment import BuildingGraph, Difficulty, Node, NodeType, generate_scenario
 from omniguard.search import (
-    OneStepLookaheadHeuristic, SearchProblem, StaticDistanceHeuristic,
-    astar, breadth_first, manhattan, uniform_cost,
+    SearchProblem, StaticDistanceHeuristic,
+    astar, bfs, dfs, greedy, manhattan, one_step_lookahead, ucs,
 )
+
+ALGORITHMS = {
+    "bfs": bfs, "dfs": dfs, "ucs": ucs,
+    "greedy": partial(greedy, heuristic=manhattan), "astar": partial(astar, heuristic=manhattan),
+}
+
+
+def _graph(positions: dict[str, tuple[float, float]], *edges) -> BuildingGraph:
+    graph = BuildingGraph()
+    for name, pos in positions.items():
+        graph.add_node(Node(name, NodeType.CORRIDOR, pos))
+    for edge in edges:
+        graph.add_edge(*edge)
+    return graph
 
 
 class TestSearch(unittest.TestCase):
-    def test_admissible_heuristics_are_optimal_under_dynamics(self) -> None:
+    def test_all_algorithms_on_changing_buildings(self) -> None:
         for seed in range(5):
-            sc = ScenarioGenerator.from_difficulty(Difficulty.HARD, seed=seed)
-            g, manager = sc.graph, sc.create_dynamic_manager()
-            static = StaticDistanceHeuristic()
+            scenario = generate_scenario(Difficulty.HARD, seed)
+            graph, manager = scenario.graph, scenario.create_dynamic_manager()
+            heuristics = [manhattan, one_step_lookahead, StaticDistanceHeuristic()]
             rng = random.Random(seed)
             for tick in range(1, 41):
                 manager.step(tick)
-                start, goal = rng.sample([n.id for n in g.all_nodes() if n.is_traversable], 2)
-                problem = SearchProblem(g, start, [goal])
-                best = uniform_cost(problem)
-                if not best.found:
-                    for h in (manhattan, static):
-                        self.assertFalse(astar(problem, h).found)
-                    continue
-                for h in (manhattan, static, OneStepLookaheadHeuristic()):
+                start, goal = rng.sample([n.id for n in graph.all_nodes() if not n.is_blocked], 2)
+                problem = SearchProblem(graph, start, [goal])
+                best = ucs(problem)
+                for h in heuristics:  # A* is optimal with every heuristic
                     self.assertAlmostEqual(astar(problem, h).cost, best.cost)
-                self.assertGreaterEqual(breadth_first(problem).cost, best.cost - 1e-9)
-                self._check_consistent(g, frozenset([goal]), static)
+                    self._check_consistent(graph, h(graph, problem.goals))
+                others = [bfs(problem), dfs(problem)] + [greedy(problem, h) for h in heuristics]
+                for result in others:
+                    self.assertEqual(result.found, best.found)
+                    self.assertGreaterEqual(result.cost, best.cost - 1e-9)
+                    if result.found:
+                        self._check_path(problem, goal, result)
 
-    def _check_consistent(self, graph, goals, static) -> None:
-        for factory in (static, OneStepLookaheadHeuristic()):
-            h = factory(graph, goals)
-            for node in graph.all_nodes():
-                for nbr, cost in graph.neighbors(node.id):
-                    self.assertLessEqual(h(node.id), cost + h(nbr) + 1e-9)
+    def _check_consistent(self, graph, h) -> None:
+        for node in graph.all_nodes():
+            for nbr, cost in graph.neighbors(node.id):
+                self.assertLessEqual(h(node.id), cost + h(nbr) + 1e-9)
+
+    def _check_path(self, problem, goal, result) -> None:
+        self.assertEqual((result.path[0], result.path[-1]), (problem.start, goal))
+        steps = zip(result.path, result.path[1:])
+        cost = sum(dict(problem.successors(a))[b] for a, b in steps)
+        self.assertAlmostEqual(result.cost, cost)
+
+    def test_what_each_algorithm_prefers(self) -> None:
+        # From s to g: a direct but expensive corridor, a cheap way through a and
+        # b, and a long way through c, d, e and f, which is the first branch of s.
+        graph = _graph(
+            {"s": (0, 0), "g": (2, 0), "a": (0, 1), "b": (2, 1),
+             "c": (0, -1), "d": (0, -2), "e": (2, -2), "f": (2, -1)},
+            ("s", "c", 1), ("c", "d", 1), ("d", "e", 2), ("e", "f", 1), ("f", "g", 1),
+            ("s", "a", 1), ("a", "b", 2), ("b", "g", 1), ("s", "g", 9),
+        )
+        problem = SearchProblem(graph, "s", ["g"])
+        results = {name: search(problem) for name, search in ALGORITHMS.items()}
+        found = {name: ("".join(r.path), r.cost) for name, r in results.items()}
+        self.assertEqual(found, {
+            "dfs": ("scdefg", 6),  # the first branch
+            "bfs": ("sg", 9), "greedy": ("sg", 9),  # fewest moves; closest to the goal
+            "ucs": ("sabg", 4), "astar": ("sabg", 4),  # lowest cost
+        })
 
     def test_no_goals(self) -> None:
-        sc = ScenarioGenerator.from_difficulty(Difficulty.EASY, seed=1)
-        start = sc.graph.drone_bases()[0].id
-        self.assertFalse(uniform_cost(SearchProblem(sc.graph, start, [])).found)
+        graph = _graph({"a": (0, 0), "b": (1, 0)}, ("a", "b"))
+        for name, search in ALGORITHMS.items():
+            with self.subTest(name):
+                self.assertFalse(search(SearchProblem(graph, "a", [])).found)
 
-    def test_unreachable_goal_and_replanning_after_door_opens(self) -> None:
-        graph = BuildingGraph()
-        graph.add_node(Node("start", NodeType.DRONE_BASE, (0.0, 0.0)))
-        graph.add_node(Node("door", NodeType.DOOR, (1.0, 0.0)))
-        graph.add_node(Node("goal", NodeType.ASSET, (2.0, 0.0)))
-        graph.add_edge("start", "door")
-        graph.add_edge("door", "goal")
+    def test_closed_door_and_replanning_after_it_opens(self) -> None:
+        graph = _graph(
+            {"start": (0, 0), "door": (1, 0), "goal": (2, 0)}, ("start", "door"), ("door", "goal")
+        )
         problem = SearchProblem(graph, "start", ["goal"])
-
-        graph.set_node_blocked("door", True)
-        blocked_result = uniform_cost(problem)
-        self.assertFalse(blocked_result.found)
-        self.assertIsNone(blocked_result.path)
-
-        graph.set_node_blocked("door", False)
-        replanned = uniform_cost(problem)
-        self.assertTrue(replanned.found)
-        self.assertEqual(replanned.path, ["start", "door", "goal"])
-
-    def test_cost_scales_follow_building_changes(self) -> None:
-        graph = BuildingGraph()
-        graph.add_node(Node("a", NodeType.CORRIDOR, (0.0, 0.0)))
-        graph.add_node(Node("b", NodeType.CORRIDOR, (1.0, 0.0)))
-        graph.add_edge("a", "b", base_cost=2.0)
-        self.assertEqual(graph.cost_scales(), (2.0, 1.0))
-        graph.set_edge_cost_multiplier("a", "b", 0.5)
-        self.assertEqual(graph.cost_scales(), (1.0, 0.5))
+        for name, search in ALGORITHMS.items():
+            with self.subTest(name):
+                graph.get_node("door").is_blocked = True
+                self.assertIsNone(search(problem).path)
+                graph.get_node("door").is_blocked = False
+                self.assertEqual(search(problem).path, ["start", "door", "goal"])
 
 
 if __name__ == "__main__":

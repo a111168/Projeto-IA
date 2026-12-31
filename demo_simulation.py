@@ -8,7 +8,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 
-from omniguard.environment import Difficulty, ScenarioGenerator
+from omniguard.environment import Difficulty, generate_scenario
 from omniguard.simulation import Simulation
 
 
@@ -20,7 +20,7 @@ def main() -> None:
     args = parser.parse_args()
 
     for seed in range(args.runs):
-        scenario = ScenarioGenerator.from_difficulty(Difficulty(args.difficulty), seed=seed)
+        scenario = generate_scenario(Difficulty(args.difficulty), seed)
         m = Simulation(scenario.freeze_dynamics(args.ticks)).run(args.ticks)
         print(
             f"seed={seed:2d} ticks={m.ticks:3d} capturados={m.captured}/{m.num_intruders} "

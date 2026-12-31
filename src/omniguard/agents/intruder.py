@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
-from ..search import SearchProblem, astar, manhattan, uniform_cost
+from ..environment import Asset
+from ..search import SearchProblem, astar, manhattan
 from .base import Agent
 
 
 @dataclass(frozen=True)
 class IntruderProfile:
-    name: str
     speed: float
     quota: int  # number of assets after which it flees
     danger_weight: float  # extra cost for passing near drones
@@ -19,26 +19,29 @@ class IntruderProfile:
 
 PROFILES = {
     # Greedy and fast: wants more assets and ignores drones.
-    "opportunist": IntruderProfile("opportunist", 1.3, 3, 0.0, 0.0),
+    "opportunist": IntruderProfile(1.3, quota=3, danger_weight=0.0, awareness=0.0),
     # Cautious and slower: takes one asset and routes around drones.
-    "evasive": IntruderProfile("evasive", 1.1, 1, 4.0, 4.0),
+    "evasive": IntruderProfile(1.1, quota=1, danger_weight=4.0, awareness=4.0),
 }
 
 
 @dataclass
 class Intruder(Agent):
     profile: IntruderProfile = PROFILES["opportunist"]
-    loot_count: int = 0
-    loot_value: float = 0.0
-    loot_weight: float = 0.0
+    entered: int = 0  # tick
+    loot: list[Asset] = field(default_factory=list)
     status: str = "active"  # active | captured | escaped
 
     @property
     def speed(self) -> float:
-        return self.profile.speed / (1.0 + 0.05 * self.loot_weight)
+        return self.profile.speed / (1.0 + 0.05 * sum(asset.weight for asset in self.loot))
 
-    def next_step(self, graph, drones) -> tuple[str | None, int]:
-        """Return (neighbour to move to, nodes expanded), replanning from scratch."""
+    def fleeing(self, graph) -> bool:
+        """Once the quota is met, or nothing is left to steal, it only wants to leave."""
+        return len(self.loot) >= self.profile.quota or not graph.assets(only_uncollected=True)
+
+    def next_step(self, graph, drones) -> str | None:
+        """Neighbour to move to, replanning from scratch: best asset or nearest exit."""
         near = [
             d.node for d in drones
             if graph.manhattan_distance(self.node, d.node) <= self.profile.awareness
@@ -53,23 +56,14 @@ class Intruder(Agent):
         def route(goals):
             return astar(SearchProblem(graph, self.node, goals, danger), manhattan)
 
-        exits = [n.id for n in graph.exits()]
-        assets = graph.assets(only_uncollected=True)
-        fleeing = self.loot_count >= self.profile.quota or not assets
-        expanded = 0
-        if not fleeing:
-            # Best value per cost among all assets.
-            best, best_score = None, 0.0
-            for node in assets:
+        options = []  # (value for its cost, route) of each asset within reach
+        if not self.fleeing(graph):
+            for node in graph.assets(only_uncollected=True):
                 result = route([node.id])
-                expanded += result.expanded
                 if result.found:
-                    score = node.asset.value / (1.0 + result.cost)
-                    if score > best_score:
-                        best, best_score = result, score
-            if best and len(best.path) > 1:
-                return best.path[1], expanded
-        result = route(exits)
-        expanded += result.expanded
-        path = result.path
-        return (path[1] if path and len(path) > 1 else None), expanded
+                    options.append((node.asset.value / (1.0 + result.cost), result))
+        if options:
+            _, best = max(options, key=lambda option: option[0])
+        else:
+            best = route([n.id for n in graph.exits()])
+        return best.next_node
