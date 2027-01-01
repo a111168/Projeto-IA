@@ -1,129 +1,195 @@
-from __future__ import annotations
-
-from pathlib import Path
-import sys
 import unittest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-
-from omniguard.agents import DRONE_TYPES, PROFILES, Agent, gap
-from omniguard.environment import (
-    BuildingGraph, Difficulty, DynamicConfig, Node, NodeType, Scenario, generate_scenario,
-)
-from omniguard.simulation import Simulation
-from omniguard.simulation.engine import BATTERY_MARGIN
-
-
-def _building(nodes: dict[str, tuple[NodeType, tuple[float, float]]], *edges) -> Scenario:
-    """Hand-made building with one opportunist and no random events."""
-    graph = BuildingGraph()
-    for name, (node_type, pos) in nodes.items():
-        graph.add_node(Node(name, node_type, pos))
-    for u, v in edges:
-        graph.add_edge(u, v)
-    config = DynamicConfig(intruder_profiles=("opportunist",)).without_random_events()
-    return Scenario(seed=0, graph=graph, dynamics=config)
+from omniguard.agents import Intruder
+from omniguard.building import Building
+from omniguard.scenario import LEVELS
+from omniguard.search import SEARCHES, bfs
+from omniguard.simulation import ALARM, CHARGE, RESERVE, Simulation
+from omniguard.strategies import (cooperative_interception, direct_pursuit,
+                                  independent_interception, predict)
 
 
-def _one_drone():
-    scenario = generate_scenario(Difficulty.EASY, seed=1, intruder_profiles=())
-    sim = Simulation(scenario, drone_types=("scout",))
-    return sim, sim.drones[0]
+def stand_still(sim):
+    pass
+
+
+def corridor(drone, intruder):
+    """Simulation in a corridor of 30 nodes, with a drone and an intruder where we want."""
+    sim = Simulation("easy", 0, stand_still, drones=("scout",), profiles=("opportunist",))
+    sim.building = Building()
+    for x in range(29):
+        sim.building.add_edge((x, 0), (x + 1, 0), 1)
+    sim.building.places = {"exit": [(29, 0)], "station": [], "door": [], "barrier": []}
+    sim.tick = 1
+    sim.intruders = sim.intruders[:1]
+    sim.drones[0].node, sim.intruders[0].node = (drone, 0), (intruder, 0)
+    return sim, sim.drones[0], sim.intruders[0]
 
 
 class TestSimulation(unittest.TestCase):
-    def test_gap(self) -> None:
-        a = Agent("a", "u", "v", progress=0.3)
-        b = Agent("b", "v", "u", progress=0.6)
-        self.assertAlmostEqual(gap(a, b), 0.1)
-        self.assertAlmostEqual(gap(a, Agent("c", "v")), 0.7)
-        self.assertEqual(gap(a, Agent("d", "w")), float("inf"))
-        self.assertEqual(gap(Agent("e", "u"), Agent("f", "u")), 0.0)
+    def test_agents_move_at_their_speed(self):
+        sim, drone, intruder = corridor(0, 29)
+        for tick in range(10):
+            sim.move(drone, [(x, 0) for x in range(drone.node[0], 25)])
+        self.assertAlmostEqual(drone.node[0] + drone.saved, 10 * drone.speed)
+        self.assertEqual(drone.battery, drone.full - drone.node[0])
 
-    def test_agents_move_at_their_speed(self) -> None:
-        # Two corridors with 20 nodes: "a" for the drone and "b" for the intruder.
-        nodes, edges = {}, []
-        for row, y in (("a", 0), ("b", 9)):
-            for x in range(20):
-                nodes[f"{row}{x}"] = (NodeType.CORRIDOR, (x, y))
-            edges += [(f"{row}{x}", f"{row}{x + 1}") for x in range(19)]
-        nodes["a0"] = (NodeType.DRONE_BASE, (0, 0))
-        nodes["a19"] = (NodeType.CHARGING_STATION, (19, 0))
-        nodes["b19"] = (NodeType.EXIT, (19, 9))
-        for kind in DRONE_TYPES:
-            scenario = _building(nodes, *edges)
-            sim = Simulation(scenario, lambda sim: {"D1": "a19"}, drone_types=(kind,))
-            drone, intruder = sim.drones[0], sim.intruders[0]
-            intruder.node = "b0"  # nothing to steal: it goes to the exit
-            for _ in range(10):
-                sim.step()
-            for agent, speed in ((drone, drone.kind.speed), (intruder, intruder.speed)):
-                distance = int(agent.node[1:]) + agent.progress + agent.leftover
-                self.assertAlmostEqual(distance, 10 * speed)
+    def test_capture_by_moving_into_each_other(self):
+        sim, drone, intruder = corridor(5, 6)
+        sim.move(drone, [(5, 0), (6, 0), (7, 0)])
+        self.assertEqual((intruder.status, drone.node), ("captured", (6, 0)))
 
-    def test_capture_where_two_routes_cross(self) -> None:
-        # The drone goes from w to e and the intruder from n to s, through c.
-        scenario = _building(
-            {"w": (NodeType.DRONE_BASE, (-1, 0)), "c": (NodeType.CORRIDOR, (0, 0)),
-             "e": (NodeType.CHARGING_STATION, (1, 0)), "n": (NodeType.CORRIDOR, (0, 1)),
-             "s": (NodeType.EXIT, (0, -1))},
-            ("w", "c"), ("c", "e"), ("n", "c"), ("c", "s"),
-        )
-        sim = Simulation(scenario, lambda sim: {"D1": "e"}, drone_types=("scout",))
-        sim.intruders[0].node = "n"
+        sim, drone, intruder = corridor(5, 6)
+        sim.move(intruder, [(6, 0), (5, 0), (4, 0)])
+        self.assertEqual((intruder.status, intruder.node), ("captured", (5, 0)))
+
+    def test_capture_of_who_enters_where_a_drone_waits(self):
+        sim, drone, intruder = corridor(29, 29)
         sim.step()
-        self.assertEqual(sim.intruders[0].status, "captured")
+        self.assertEqual(intruder.status, "captured")
 
-    def test_runs_are_reproducible_and_consistent(self) -> None:
-        for difficulty in Difficulty:
-            scenario = generate_scenario(difficulty, seed=4).freeze_dynamics(150)
-            before = scenario.graph.clone()
-            first = Simulation(scenario).run(150)
-            self.assertEqual(first, Simulation(scenario).run(150))
-            self.assertEqual(scenario.graph.all_nodes(), before.all_nodes())
-            self.assertEqual(scenario.graph.all_edges(), before.all_edges())
-            self.assertLessEqual(first.captured + first.escaped, first.num_intruders)
-            self.assertGreaterEqual(first.energy_used, 0.0)
+    def test_each_profile_steals_in_its_own_way(self):
+        # cheap asset -- o -- intruder -- o -- o -- valuable asset
+        sim, drone, intruder = corridor(29, 10)
+        sim.building.assets = {(8, 0): 100, (13, 0): 500}
+        for profile, target in (("opportunist", (8, 0)), ("evasive", (13, 0))):
+            path = Intruder((10, 0), profile, entry=1).plan(sim.building, [])
+            self.assertEqual(path[-1], target)
 
-    def test_drone_does_not_leave_goal_without_reachable_charger(self) -> None:
-        sim, drone = _one_drone()
-        sim.goals[drone.id] = sim.graph.neighbors(drone.node)[0][0]
-        for station in sim.graph.charging_stations():
-            station.is_available = False
-        self.assertIsNone(sim._drone_next(drone))
+    def test_the_evasive_only_steals_what_it_wants(self):
+        # exit -- evasive -- cheap asset -- valuable asset
+        sim, drone, intruder = corridor(29, 1)
+        sim.building.places["exit"], sim.drones = [(0, 0)], []
+        sim.building.assets = {(5, 0): 100, (9, 0): 500}
+        sim.intruders = [Intruder((1, 0), "evasive", entry=1)]
+        sim.run()
+        self.assertEqual((sim.intruders[0].status, sim.intruders[0].loot), ("escaped", [500]))
 
-    def test_drone_holds_position_at_goal(self) -> None:
-        sim, drone = _one_drone()
-        sim.goals[drone.id] = drone.node
-        self.assertIsNone(sim._drone_next(drone))
-        drone.battery = 1.0  # too low to wait: go and recharge
-        self.assertIsNotNone(sim._drone_next(drone))
+    def test_the_evasive_never_goes_through_a_drone_that_it_sees(self):
+        # evasive -- o -- drone -- o -- asset and exit: it waits
+        sim, drone, intruder = corridor(12, 10)
+        sim.building.assets = {(14, 0): 500}
+        evasive = Intruder((10, 0), "evasive", entry=1)
+        self.assertEqual(evasive.plan(sim.building, [drone]), [])
+        self.assertEqual(evasive.plan(sim.building, [])[-1], (14, 0))
 
-    def test_battery_check_uses_second_nearest_station(self) -> None:
-        sim, drone = _one_drone()
-        stations = [n.id for n in sim.graph.charging_stations()]
-        near, far = sorted(sim.route(drone.node, [s]).cost for s in stations)
-        self.assertLess(near, far)
+    def test_the_drones_go_to_an_intruder_who_is_trapped(self):
+        # dead end -- evasive -- o -- o -- drone -- ... -- exit
+        for strategy in (cooperative_interception, independent_interception, direct_pursuit):
+            sim, drone, intruder = corridor(4, 1)
+            sim.strategy, sim.intruders = strategy, [Intruder((1, 0), "evasive", entry=1)]
+            for tick in range(6):
+                sim.step()
+            self.assertEqual(sim.intruders[0].status, "captured")
 
-        drone.battery = (near + far) / 2 * drone.kind.energy_per_unit * BATTERY_MARGIN
-        self.assertFalse(sim._can_recharge_from(drone, drone.node, 0.0, stations))
+    def test_barriers_close_for_some_ticks_after_a_theft(self):
+        sim, drone, intruder = corridor(0, 20)
+        barrier = (10, 0)
+        sim.drones, sim.building.places["barrier"] = [], [barrier]
+        sim.building.assets = {(20, 0): 100, (28, 0): 100}
+        sim.step()  # it steals the asset where it is
+        self.assertEqual((intruder.loot, sim.building.closed), ([100], set()))
+        for tick in range(ALARM):
+            sim.change_building()
+            self.assertEqual(sim.building.closed, {barrier})
+            sim.tick += 1
+        sim.change_building()
+        self.assertEqual(sim.building.closed, set())
 
-    def test_intruder_leaves_when_nothing_is_left_to_steal(self) -> None:
-        scenario = generate_scenario(Difficulty.EASY, seed=1, intruder_profiles=("evasive",))
-        for node in scenario.graph.assets():
-            node.asset.collected_by = "someone"
-        result = Simulation(scenario, lambda sim: {}).run(50)
-        self.assertEqual((result.ticks, result.escaped, result.stolen_value), (1, 1, 0))
+    def test_a_door_closes_when_nobody_is_in_the_way(self):
+        sim, drone, intruder = corridor(5, 20)
+        door = (5, 0)
+        sim.building.places["door"], sim.changes = [door], [[]] * len(sim.changes)
+        sim.off = {door}
+        sim.change_building()
+        self.assertEqual(sim.building.closed, set())  # the drone is there
+        drone.node = (6, 0)
+        sim.change_building()
+        self.assertEqual(sim.building.closed, {door})
 
-    def test_intruders_who_enter_later_have_the_chosen_profile(self) -> None:
-        entered_later = 0
-        for seed in range(5):
-            scenario = generate_scenario(Difficulty.HARD, seed, intruder_profiles=("evasive",))
-            sim = Simulation(scenario.freeze_dynamics(60), lambda sim: {})
-            sim.run(60)
-            entered_later += len(sim.intruders) - 1
-            self.assertEqual({i.profile for i in sim.intruders}, {PROFILES["evasive"]})
-        self.assertGreater(entered_later, 0)
+    def test_a_station_out_of_service_does_not_recharge_but_lets_everybody_through(self):
+        sim, drone, intruder = corridor(5, 20)
+        station = (5, 0)
+        sim.building.places["station"], sim.off = [station], {station}
+        drone.charging, drone.battery = True, 10
+        sim.change_building()
+        sim.move_drone(drone)
+        self.assertEqual((drone.battery, sim.building.closed), (10, set()))
+        sim.off = set()
+        sim.move_drone(drone)
+        self.assertEqual(drone.battery, 10 + CHARGE)
+
+    def test_without_drones_everybody_steals_and_escapes(self):
+        for level in LEVELS:
+            sim = Simulation(level, 3, stand_still, drones=())
+            sim.run()
+            for intruder in sim.intruders:
+                self.assertEqual(intruder.status, "escaped")
+                if sim.building.assets:
+                    self.assertEqual(len(intruder.loot), intruder.quota)
+
+    def test_everybody_always_has_a_way_out(self):
+        sim = Simulation("hard", 5, cooperative_interception)
+        while not sim.finished():
+            sim.step()
+            for agent in sim.drones + sim.active():
+                self.assertTrue(bfs(sim.building, agent.node, sim.building.places["exit"])[0])
+                self.assertNotIn(agent.node, sim.building.closed)
+                self.assertGreaterEqual(agent.battery, 0)
+
+    def test_drone_recharges_when_the_battery_is_low(self):
+        sim = Simulation("easy", 0, stand_still)
+        sim.changes = [[]] * len(sim.changes)
+        drone = sim.drones[0]
+        drone.battery = RESERVE - 1
+        for tick in range(20):
+            sim.move_drone(drone)
+        self.assertIn(drone.goal, sim.building.places["base"])
+        self.assertGreater(drone.battery, RESERVE)
+
+    def test_same_seed_gives_the_same_mission(self):
+        for level in LEVELS:
+            first, second = (Simulation(level, 7, cooperative_interception) for _ in range(2))
+            self.assertEqual(first.run(), second.run())
+            other = Simulation(level, 7, direct_pursuit)  # the events do not depend on the drones
+            self.assertEqual(first.changes, other.changes)
+
+    def test_every_algorithm_can_guide_the_drones(self):
+        for search in SEARCHES:
+            for strategy in (direct_pursuit, cooperative_interception):
+                results = Simulation("medium", 2, strategy, search).run()
+                self.assertGreater(results["expanded"], 0)
+
+    def test_the_drones_go_to_the_routes_of_the_intruder(self):
+        sim = Simulation("medium", 4, cooperative_interception)
+        asset = sim.building.places["asset"][0]
+        sim.intruders[0].entry, sim.intruders[0].seen = 0, (asset, 0)
+        cooperative_interception(sim)
+        routes = predict(sim, asset, 0)
+        for drone in sim.drones:
+            self.assertTrue(any(drone.goal in route for route in routes))
+
+    def test_a_drone_that_is_recharging_keeps_its_goal_and_does_not_count(self):
+        sim = Simulation("medium", 1, stand_still)
+        recharging, other = sim.drones
+        recharging.charging = True
+        goal = recharging.goal
+        cooperative_interception(sim)
+        together = other.goal
+        self.assertEqual(recharging.goal, goal)
+        other.goal, sim.drones = other.node, [other]
+        cooperative_interception(sim)
+        self.assertEqual(other.goal, together)
+
+    def test_only_cooperation_separates_the_drones(self):
+        # two equal drones in the same place
+        sim = Simulation("medium", 1, stand_still, drones=("scout", "scout"))
+        first, second = sim.drones
+        second.node = second.goal = first.node
+        independent_interception(sim)
+        self.assertEqual(first.goal, second.goal)
+        cooperative_interception(sim)
+        self.assertNotEqual(first.goal, second.goal)
 
 
 if __name__ == "__main__":

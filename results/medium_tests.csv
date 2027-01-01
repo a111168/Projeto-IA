@@ -1,0 +1,11 @@
+test,difference,margin,result
+H1: captura com 2 drones - com 1,16.999999999999996,2.784789853370831,confirmada
+H1: captura com 3 drones - com 2,6.8888888888888875,1.8144700279440489,confirmada
+H1: captura com 4 drones - com 3,0.9999999999999999,0.7783103342118033,confirmada
+"H2: custo independent - cooperative, 2 drones",7.03,3.080157458020359,confirmada
+"H2: custo independent - cooperative, 3 drones",19.71,4.725361773804555,confirmada
+"H2: custo independent - cooperative, 4 drones",28.72,5.7065104574104755,confirmada
+"H3: captura cooperative - independent, 2 drones",5.999999999999999,2.2699313276792172,confirmada
+"H3: captura cooperative - independent, 3 drones",5.999999999999999,1.8545889466484464,confirmada
+"H3: captura cooperative - independent, 4 drones",5.111111111111111,1.5261603126706893,confirmada
+H3: esse ganho com 4 drones - com 2,-0.888888888888889,2.285669298159908,inconclusiva
