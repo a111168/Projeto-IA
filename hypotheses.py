@@ -1,13 +1,15 @@
-"""Tests the three hypotheses of the report, always with the same missions.
+"""Tests the four hypotheses of the report, always with the same missions.
 
 1. More drones capture more.
 2. Cooperation reduces the operating cost.
 3. Coordination adds more when there are more drones.
+4. Drones that adapt to the changes of the building capture more.
 
     python3 hypotheses.py --level hard
 
 Cooperation is measured against the independent strategy, which predicts the same routes
-but where each drone decides by itself. The direct pursuit is there for reference.
+but where each drone decides by itself. Adaptation is measured against the same cooperative
+strategy, planning as if nothing had closed. The direct pursuit is there for reference.
 It saves three tables in results/: every mission, the averages and the tests.
 """
 
@@ -23,15 +25,17 @@ from omniguard.strategies import (cooperative_interception, direct_pursuit,
 FIRST_SEED = 10000  # these missions were not used to tune the strategy
 FLEET = ("scout", "heavy", "scout", "heavy")  # with n drones, the first n of these
 STRATEGIES = {
-    "direct": direct_pursuit,
-    "independent": independent_interception,
-    "cooperative": cooperative_interception,
+    "direct": (direct_pursuit, "on"),
+    "independent": (independent_interception, "on"),
+    "cooperative": (cooperative_interception, "on"),
+    "unadapted": (cooperative_interception, "off"),
 }
 
 
 def mission(level, seed, strategy, drones):
     """Results of one mission, as a line of the table."""
-    r = Simulation(level, seed, STRATEGIES[strategy], drones=FLEET[:drones]).run()
+    function, adaptation = STRATEGIES[strategy]
+    r = Simulation(level, seed, function, drones=FLEET[:drones], adaptation=adaptation).run()
     capture = 100 * r["captured"] / r["intruders"]
     return {"strategy": strategy, "drones": drones, "seed": seed,
             "capture": capture, "cost": r["cost"], "stolen": r["stolen"],
@@ -96,6 +100,9 @@ def main():
     for n in (2, 3, 4):
         differences[f"H3: captura cooperative - independent, {n} drones"] = gain[n]
     differences["H3: esse ganho com 4 drones - com 2"] = minus(gain[4], gain[2])
+    for n in (2, 3, 4):
+        differences[f"H4: captura cooperative - unadapted, {n} drones"] = minus(
+            get("capture", "cooperative", n), get("capture", "unadapted", n))
 
     tests = []
     print()

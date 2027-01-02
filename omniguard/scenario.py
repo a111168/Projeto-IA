@@ -3,7 +3,7 @@
 from .building import Building
 
 # size: side of the building; exit to barrier: how many there are of each;
-# change: chance of each door, barrier or station opening or closing in a tick
+# change: chance of each door or station opening or closing in a tick
 LEVELS = {
     "easy": {"size": 7, "exit": 2, "base": 4, "station": 2, "asset": 4,
              "door": 4, "barrier": 2, "intruders": 2, "change": 0.03},
@@ -14,6 +14,8 @@ LEVELS = {
     "extreme": {"size": 19, "exit": 4, "base": 4, "station": 5, "asset": 16,
                 "door": 22, "barrier": 14, "intruders": 6, "change": 0.14},
 }
+
+DYNAMICS = {"static": 0, "normal": 1, "triple": 3}
 
 
 def generate_building(level, rng, distribution="spread"):

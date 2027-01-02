@@ -1,9 +1,10 @@
 """Simulation of a mission, tick by tick."""
 
 import random
+from copy import copy
 
 from .agents import Drone, Intruder
-from .scenario import LEVELS, generate_building
+from .scenario import DYNAMICS, LEVELS, generate_building
 from .search import astar, static_distance
 
 MAX_TICKS = 200
@@ -15,7 +16,7 @@ ALARM = 10  # ticks that the barriers stay closed after a theft
 class Simulation:
     def __init__(self, level, seed, strategy, search=astar, heuristic=static_distance,
                  drones=("scout", "heavy"), profiles=("opportunist", "evasive"),
-                 distribution="spread"):
+                 distribution="spread", dynamics="normal", adaptation="on"):
         self.strategy, self.search, self.heuristic = strategy, search, heuristic
         self.tick = self.cost = self.capture_time = self.expanded = self.searches = 0
 
@@ -32,10 +33,16 @@ class Simulation:
                      entry=1 if i < 2 else self.rng.randint(5, 40))
             for i in range(level["intruders"])
         ]
+        self.known = self.building
+        if adaptation == "off":
+            self.known = copy(self.building)
+            self.known.closed = set()
+        chance = level["change"] * DYNAMICS[dynamics]
         self.changes = [
-            [n for n in places["door"] + places["station"] if self.rng.random() < level["change"]]
+            [n for n in places["door"] + places["station"] if self.rng.random() < chance]
             for _ in range(MAX_TICKS)
         ]
+        self.alarm_ticks = ALARM * DYNAMICS[dynamics]
         self.off = set()  # doors that should be closed and stations that are not working
         self.alarm = 0  # the barriers stay closed until this tick
 
@@ -99,7 +106,7 @@ class Simulation:
 
     def route(self, start, goals):
         """Path found by the search algorithm of the drones."""
-        path, cost, expanded = self.search(self.building, start, goals, self.heuristic)
+        path, cost, expanded = self.search(self.known, start, goals, self.heuristic)
         self.searches += 1
         self.expanded += expanded
         return path
@@ -110,6 +117,8 @@ class Simulation:
         """Go through the corridors that the speed and the battery allow in this tick."""
         agent.saved += agent.speed
         for node in path[1:]:
+            if node in self.building.closed:
+                break
             cost = self.building.path_cost([agent.node, node])
             if cost > min(agent.saved, agent.battery):
                 return
@@ -142,7 +151,7 @@ class Simulation:
         elif path and intruder.node == path[-1] and intruder.node in building.assets:
             intruder.loot.append(building.assets.pop(intruder.node))
             intruder.seen = (intruder.node, self.tick)  # the theft sets off the alarm
-            self.alarm = self.tick + ALARM
+            self.alarm = self.tick + self.alarm_ticks
 
     def move_drone(self, drone):
         """Go to its goal, or to the nearest working station when the battery is low."""

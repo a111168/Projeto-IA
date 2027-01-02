@@ -11,7 +11,7 @@ import csv
 from pathlib import Path
 from statistics import mean, stdev
 
-from omniguard.scenario import LEVELS
+from omniguard.scenario import DYNAMICS, LEVELS
 from omniguard.search import HEURISTICS, SEARCHES
 from omniguard.simulation import Simulation
 from omniguard.strategies import cooperative_interception, direct_pursuit
@@ -25,6 +25,8 @@ STUDIES = {
                           ("scout", "heavy"), ("scout", "heavy") * 2]),
     "intruders": ("profiles", [("opportunist",), ("evasive",), ("opportunist", "evasive")]),
     "distributions": ("distribution", ["spread", "clustered"]),
+    "dynamics": ("dynamics", list(DYNAMICS)),
+    "adaptation": ("adaptation", ["on", "off"]),
 }
 
 
